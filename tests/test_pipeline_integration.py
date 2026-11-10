@@ -237,3 +237,102 @@ def test_tile_by_tile_run_matches_whole_array_computation(tmp_path, monkeypatch)
             statistics.green_area_stats_by_region(expected, YEARS, masks).to_csv(index=False)
         )),
     )
+
+
+def _fake_acquire_tile_year(connection, tile, year, config, ndvi_out, obs_out, exclude_dates=()) -> None:
+    minx, _, _, maxy = tile.bounds
+    rng = np.random.default_rng(tile.row * 100 + tile.col + year)
+    ndvi_out.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(
+        ndvi_out, "w", driver="GTiff", height=TILE_PX, width=TILE_PX, count=1, dtype="float16",
+        crs="EPSG:3006", transform=rasterio.transform.from_origin(minx, maxy, GRID_SIZE, GRID_SIZE), nodata=np.nan,
+    ) as dst:
+        dst.write(rng.uniform(0.0, 0.9, size=(TILE_PX, TILE_PX)).astype(np.float16), 1)
+    obs_out.write_bytes(b"x")
+
+
+def _fake_rgb_value(tile, year) -> np.ndarray:
+    return np.array([tile.row + 1, tile.col + 1, year % 100], dtype=np.float32) / 100
+
+
+def _fake_acquire_tile_year_rgb(connection, tile, year, config, rgb_out, exclude_dates=()) -> None:
+    """Constant per-tile/year reflectance per band, so the mosaic placement can be checked exactly."""
+    minx, _, _, maxy = tile.bounds
+    reflectance = np.broadcast_to(_fake_rgb_value(tile, year)[:, None, None], (3, TILE_PX, TILE_PX)).copy()
+    reflectance[:, 0, 0] = np.nan  # some nodata
+    acquisition.write_rgb(
+        acquisition.reflectance_to_uint16(reflectance),
+        rasterio.transform.from_origin(minx, maxy, GRID_SIZE, GRID_SIZE),
+        "EPSG:3006",
+        rgb_out,
+    )
+
+
+def _two_tile_roi(tmp_path) -> Path:
+    roi_path = tmp_path / "roi.gpkg"
+    gpd.GeoDataFrame({"geometry": [box(5, 5, 195, 95)]}, crs="EPSG:3006").to_file(roi_path, driver="GPKG")
+    return roi_path
+
+
+def test_save_rgb_writes_rgb_mosaics_and_reuses_cache(tmp_path, monkeypatch):
+    from urban_green.grid import Tile
+
+    monkeypatch.setattr(acquisition, "connect", lambda config: None)
+    monkeypatch.setattr(acquisition, "acquire_tile_year", _fake_acquire_tile_year)
+    rgb_calls = []
+
+    def recording_rgb(*args):
+        rgb_calls.append(args[1:3])
+        _fake_acquire_tile_year_rgb(*args)
+
+    monkeypatch.setattr(acquisition, "acquire_tile_year_rgb", recording_rgb)
+
+    config = PipelineConfig(
+        roi_path=_two_tile_roi(tmp_path), years=YEARS, output_dir=tmp_path / "out",
+        tile_store_dir=tmp_path / "tile_store", tile_size=100, ndvi_threshold=0.45, save_rgb=True,
+    )
+    run(config)
+    assert len(rgb_calls) == 2 * len(YEARS)  # tiles (0, 0) and (0, 1)
+
+    stitched = config.output_dir / "stitched"
+    for year in YEARS:
+        with rasterio.open(stitched / f"rgb_{year}.vrt") as src:
+            assert src.count == 3
+            assert src.dtypes == ("uint16",) * 3
+            assert src.nodata == acquisition.RGB_NODATA
+            assert [ci.name for ci in src.colorinterp] == ["red", "green", "blue"]
+            assert src.shape == (TILE_PX, 2 * TILE_PX)
+            assert src.bounds == (0, 0, 200, 100)
+            rgb = src.read()
+        for col, tile in enumerate([Tile(0, 0, (0, 0, 100, 100)), Tile(0, 1, (100, 0, 200, 100))]):
+            block = rgb[:, :, col * TILE_PX:(col + 1) * TILE_PX]
+            expected = np.round(_fake_rgb_value(tile, year) * acquisition.RGB_SCALE).astype(np.uint16)
+            assert (block[:, 0, 0] == acquisition.RGB_NODATA).all()
+            np.testing.assert_array_equal(block[:, 1:, 1:], np.broadcast_to(expected[:, None, None], (3, 9, 9)))
+
+    # A second run against the same tile store reuses the cached RGB tiles.
+    rgb_calls.clear()
+    run(config)
+    assert rgb_calls == []
+
+
+def test_rgb_not_acquired_without_save_rgb(tmp_path, monkeypatch):
+    monkeypatch.setattr(acquisition, "connect", lambda config: None)
+    monkeypatch.setattr(acquisition, "acquire_tile_year", _fake_acquire_tile_year)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("RGB should not be acquired without save_rgb")
+
+    monkeypatch.setattr(acquisition, "acquire_tile_year_rgb", fail)
+
+    config = PipelineConfig(
+        roi_path=_two_tile_roi(tmp_path), years=YEARS, output_dir=tmp_path / "out",
+        tile_store_dir=tmp_path / "tile_store", tile_size=100, ndvi_threshold=0.45,
+    )
+    run(config)
+    assert not list((config.output_dir / "stitched").glob("rgb_*.vrt"))
+
+
+def test_reflectance_to_uint16_scales_clips_and_masks_nodata():
+    values = np.array([[[np.nan, 0.0, 0.12345, 1.5]]], dtype=np.float32)
+    np.testing.assert_array_equal(acquisition.reflectance_to_uint16(values), [[[0, 1, 1234, 10_000]]])

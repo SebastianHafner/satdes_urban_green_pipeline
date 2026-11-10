@@ -21,6 +21,7 @@ dependencies = [
     "matplotlib>=3.8",
     "tqdm>=4.65",
     "pyarrow>=14.0",
+    "pillow>=10.0",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +29,7 @@ dev = ["pytest>=7.0"]
 
 [project.scripts]
 urban-green = "urban_green.cli:main"
+urban-green-gifs = "urban_green.gifs:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

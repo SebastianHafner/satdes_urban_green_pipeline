@@ -79,6 +79,7 @@ def run(config: PipelineConfig) -> Path:
         logger.info("Acquiring annual max-NDVI for %d tiles x %d years", len(tiles), len(config.years))
         acquisition.acquire_all(connection, tiles, config.years, config, tile_store)
         tile_paths = stitching.resolve_tile_paths(tile_store, tiles, config.years)
+        rgb_tile_paths = stitching.resolve_rgb_tile_paths(tile_store, tiles, config.years) if config.save_rgb else None
 
     # Create ROI-wide products from tiles
     transform, out_shape = stitching.tile_grid([paths[config.years[0]] for paths in tile_paths.values()])
@@ -86,6 +87,13 @@ def run(config: PipelineConfig) -> Path:
     stitched_dir = config.output_dir / "stitched"
     logger.info("Writing per-year VRT mosaics to %s", stitched_dir)
     stitching.write_year_vrts(tile_paths, config.years, transform, out_shape, config.crs, stitched_dir)
+    if rgb_tile_paths is not None:
+        # RGB tiles get their own working grid, so the mosaic never depends on the NDVI pixel grid.
+        logger.info("Writing per-year RGB VRT mosaics to %s", stitched_dir)
+        rgb_transform, rgb_shape = stitching.tile_grid([paths[config.years[0]] for paths in rgb_tile_paths.values()])
+        stitching.write_year_vrts(
+            rgb_tile_paths, config.years, rgb_transform, rgb_shape, config.crs, stitched_dir, prefix="rgb"
+        )
 
     roi_geom = roi_geometry(roi)
 

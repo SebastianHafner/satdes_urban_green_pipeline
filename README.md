@@ -77,6 +77,63 @@ over an overlapping or adjacent ROI, any tiles that are already in the store are
 reused instead of re-downloaded. To bypass the cache, use `--force-reacquire`
 , or point `--tile-store` at a fresh directory.
 
+### Sentinel-2 offset and old processing baselines
+
+Reflectance is computed as `(DN - 1000) / 10000`. The +1000 DN offset exists
+only in products from processing baseline 04.00 on (all of DES from 2022, and
+ESA's reprocessed N05.00 archive). DES still serves a few older-baseline
+pre-2022 products (e.g. N02.14 on 2020-08-04 over Stockholm) next to their
+reprocessed duplicates. Applying the offset to those pushed dark pixels below
+zero, which drove max-NDVI to 1.0 over whole tiles. The pipeline therefore:
+
+- looks up, per tile and year, the days with pre-04.00 products in the DES
+  STAC catalogue and leaves those days out (DES cannot drop days inside one
+  openEO graph, so such tile-years run one job per remaining date interval and
+  are combined locally: max-NDVI and counts exactly, the RGB median as a
+  count-weighted mean of interval medians);
+- masks raw values at or below the offset (reflectance ≤ 0, and DN 0 nodata at
+  swath edges) instead of clipping them to 0.
+
+Each cached tile records the acquisition method version it was made with
+(`ACQUISITION_VERSION` in `tile_store.py`); tiles from an older version are
+re-acquired automatically on the next run.
+
+### RGB composites
+
+`--save-rgb` additionally acquires, per tile and year, a cloud-masked **median**
+red/green/blue composite (Sentinel-2 B04/B03/B02) of the same June–August
+scenes the max-NDVI is computed from — useful for visually checking the
+classification against the imagery. This is one extra DES job per tile × year,
+so it is off by default. RGB tiles are cached in the tile store (`rgb.tif`, next
+to `ndvi.tif`) independently of the NDVI: enabling `--save-rgb` for an ROI whose
+NDVI is already cached only acquires the RGB part.
+
+```bash
+python -m urban_green.cli --roi tests/data/tatorter_2023_orebro.parquet \
+    --years 2022:2025 --out ./outputs --save-rgb
+```
+
+### GIFs for presentations
+
+After a run, `urban_green.gifs` renders animated GIFs (one frame per year) from
+the output directory — no DES access needed:
+
+```bash
+python -m urban_green.gifs --out ./outputs \
+    --roi tests/data/tatorter_2023_orebro.parquet --title Örebro --save-frames
+```
+
+This writes `<output_dir>/gifs/{rgb,ndvi,vegetation,change}.gif` (`rgb` only
+for `--save-rgb` runs; pick a subset with `--products`). `change.gif` builds
+up green loss (red) and gain (green) cumulatively, with running km² totals
+from `change_statistics.csv`. All frames share one extent and one colour scale
+(the RGB contrast stretch is computed over all years jointly). Large ROIs are
+downsampled so the map is at most `--max-size` px (default 1000); there, the
+classification and change maps show the vegetated/changed *fraction* of each
+pixel block rather than dropping small changes. `--save-frames` also writes
+every frame as PNG, e.g. for slides. `--roi` is optional but recommended: it
+crops to the ROI and draws its outline.
+
 ### Notebook
 
 `notebooks/urban_green_demo.ipynb` is a thin GUI front end over the same
@@ -116,4 +173,9 @@ tile (all years) at a time, so memory use depends on the tile size, not the
 ROI size. Per-year mosaics for this ROI are written as VRTs
 (`<output_dir>/stitched/maxndvi_<year>.vrt`) for inspection; they reference
 the tile files by absolute path, so they break if the tile store is moved.
+
+With `--save-rgb`, `<output_dir>/stitched/rgb_<year>.vrt` holds the per-year
+RGB mosaic in the same way: 3 bands (red, green, blue), uint16 reflectance
+× 10000, nodata = 0. GIS tools (e.g. QGIS) display it as true colour directly;
+a contrast stretch helps.
 
