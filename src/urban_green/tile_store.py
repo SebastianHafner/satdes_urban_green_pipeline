@@ -31,8 +31,8 @@ from typing import Optional
 
 # History of the acquisition method behind cached tiles:
 #   1 -- DN offset subtracted from every scene, values below it clipped to reflectance 0.
-#   2 -- values at/below the DN offset masked as invalid, and days with pre-04.00
-#        baseline products (no DN offset) excluded (see maxndvi.scenes).
+#   2 -- values at/below the DN offset masked as invalid, and days with products
+#        lacking the DN offset (baseline < 04.00, or N99.99) excluded (see maxndvi.scenes).
 ACQUISITION_VERSION = 2
 
 _SCHEMA = """

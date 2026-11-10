@@ -22,7 +22,14 @@ def test_processing_baseline_parsed_from_product_name():
     assert scenes.processing_baseline("no baseline here") is None
 
 
-def test_no_offset_dates_keeps_only_pre_0400_products(monkeypatch):
+def test_has_offset_by_baseline():
+    assert scenes.has_offset("S2A_MSIL2A_20220628T101031_N0400_R022_T34VCL_x.SAFE")
+    assert scenes.has_offset("S2A_MSIL2A_20200628T101031_N0500_R022_T34VCL_x.SAFE")
+    assert not scenes.has_offset("S2A_MSIL2A_20200628T101031_N0214_R022_T34VCL_x.SAFE")
+    assert not scenes.has_offset("S2B_MSIL2A_20180808T103019_N9999_R108_T33VWD_20221101T211637.SAFE")
+
+
+def test_no_offset_dates_keeps_only_products_without_offset(monkeypatch):
     items = [
         {"properties": {"des:converted_from": "S2B_MSIL2A_20200804T101559_N0214_R065_T34VCL_x.SAFE",
                         "start_datetime": "2020-08-04T10:15:59.024000Z"}},
@@ -32,6 +39,8 @@ def test_no_offset_dates_keeps_only_pre_0400_products(monkeypatch):
                         "start_datetime": "2020-06-10T10:10:31.024000Z"}},
         {"properties": {"des:converted_from": "S2A_MSIL2A_20200628T101031_N0400_R022_T34VCL_x.SAFE",
                         "start_datetime": "2020-06-28T10:10:31.024000Z"}},
+        {"properties": {"des:converted_from": "S2B_MSIL2A_20200808T103019_N9999_R108_T33VWD_x.SAFE",
+                        "start_datetime": "2020-08-08T10:30:19.024000Z"}},
     ]
     seen = {}
 
@@ -42,7 +51,10 @@ def test_no_offset_dates_keeps_only_pre_0400_products(monkeypatch):
     monkeypatch.undo()  # drop the conftest stub: exercise the real lookup
     monkeypatch.setattr(scenes, "_stac_items", fake_items)
     geom = shapely.geometry.box(674_000, 6_576_000, 675_000, 6_577_000)  # Stockholm, EPSG:3006
-    assert scenes.no_offset_dates(geom, "EPSG:3006", "2020-06-01", "2020-09-01") == [dt.date(2020, 8, 4)]
+    assert scenes.no_offset_dates(geom, "EPSG:3006", "2020-06-01", "2020-09-01") == [
+        dt.date(2020, 8, 4),
+        dt.date(2020, 8, 8),
+    ]
     minx, miny, maxx, maxy = seen["bbox"]
     assert 17.9 < minx < maxx < 18.2 and 59.2 < miny < maxy < 59.4  # queried in lon/lat
 

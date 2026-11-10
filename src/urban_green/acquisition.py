@@ -81,7 +81,7 @@ def excluded_dates(tile: Tile, year: int, config: PipelineConfig) -> List[dt.dat
     """Days in the tile's summer window with products lacking the DN offset (left out of acquisition)."""
     dates = scenes.no_offset_dates(tile.geometry, config.crs, get_start_date(year), get_end_date(year))
     if dates:
-        logger.info("Tile %s %d: excluding pre-04.00 baseline days %s", tile.name, year, [d.isoformat() for d in dates])
+        logger.info("Tile %s %d: excluding days with products lacking the DN offset %s", tile.name, year, [d.isoformat() for d in dates])
     return dates
 
 

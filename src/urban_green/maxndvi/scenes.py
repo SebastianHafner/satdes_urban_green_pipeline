@@ -9,6 +9,12 @@ N0214) alongside their N0500 reprocessed duplicates. Those have no offset, so
 subtracting 1000 pushes dark (e.g. vegetation red) pixels to <= 0 -- a single
 such scene drives max-NDVI to 1.0 over whole tiles.
 
+DES also holds ~5000 products with baseline N99.99 (Sen2Cor runs made in
+November 2022, sensing dates 2018-03 to 2019-04, often with no N0500
+duplicate). Comparing raw DN against same-orbit N0500 acquisitions five days
+before and after showed they lack the offset too (about -950 DN), so they are
+treated like pre-04.00 products.
+
 openEO cannot filter on the processing baseline (it is only encoded in the
 ``des:converted_from`` product name), so the acquisition dates of old-baseline
 products are looked up here and excluded from the openEO temporal extent.
@@ -27,6 +33,7 @@ from shapely.geometry.base import BaseGeometry
 
 STAC_ITEMS_URL = "https://explorer.digitalearth.se/stac/collections/s2_msi_l2a/items"
 FIRST_OFFSET_BASELINE = 400  # processing baseline 04.00
+NO_OFFSET_BASELINES = {9999}  # N99.99: Sen2Cor-processed in DES, verified without offset
 _BASELINE = re.compile(r"_N(\d{4})_")
 _USER_AGENT = "satdes-urban-green-pipeline"
 
@@ -35,6 +42,14 @@ def processing_baseline(product_name: str) -> Optional[int]:
     """Processing baseline encoded in a SAFE product name, e.g. ..._N0214_... -> 214; None if absent."""
     match = _BASELINE.search(product_name)
     return int(match.group(1)) if match else None
+
+
+def has_offset(product_name: str) -> bool:
+    """Whether a product's DN carry the +1000 BOA offset; unknown baselines are assumed to (current default)."""
+    baseline = processing_baseline(product_name)
+    if baseline is None:
+        return True
+    return baseline >= FIRST_OFFSET_BASELINE and baseline not in NO_OFFSET_BASELINES
 
 
 def _stac_items(bbox_wgs84, start: str, end: str, timeout: int = 120) -> Iterable[dict]:
@@ -52,14 +67,14 @@ def _stac_items(bbox_wgs84, start: str, end: str, timeout: int = 120) -> Iterabl
 
 
 def no_offset_dates(geom: BaseGeometry, crs: str, start: str, end: str) -> List[dt.date]:
-    """Acquisition dates in [start, end) of products over `geom` without the -1000 DN offset (baseline < 04.00)."""
+    """Acquisition dates in [start, end) of products over `geom` without the +1000 DN offset
+    (baseline < 04.00, or N99.99)."""
     to_wgs84 = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
     bbox = to_wgs84.transform_bounds(*geom.bounds)
     dates = set()
     for item in _stac_items(bbox, start, end):
         props = item.get("properties", {})
-        baseline = processing_baseline(props.get("des:converted_from", ""))
-        if baseline is not None and baseline < FIRST_OFFSET_BASELINE:
+        if not has_offset(props.get("des:converted_from", "")):
             dates.add(dt.date.fromisoformat((props.get("start_datetime") or props["datetime"])[:10]))
     return sorted(dates)
 

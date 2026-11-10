@@ -83,10 +83,11 @@ Reflectance is computed as `(DN - 1000) / 10000`. The +1000 DN offset exists
 only in products from processing baseline 04.00 on (all of DES from 2022, and
 ESA's reprocessed N05.00 archive). DES still serves a few older-baseline
 pre-2022 products (e.g. N02.14 on 2020-08-04 over Stockholm) next to their
-reprocessed duplicates. Applying the offset to those pushed dark pixels below
+reprocessed duplicates, and ~5000 Sen2Cor-processed N99.99 products
+(2018-03 to 2019-04), which also lack the offset. Applying the offset to those pushed dark pixels below
 zero, which drove max-NDVI to 1.0 over whole tiles. The pipeline therefore:
 
-- looks up, per tile and year, the days with pre-04.00 products in the DES
+- looks up, per tile and year, the days with offset-less products in the DES
   STAC catalogue and leaves those days out (DES cannot drop days inside one
   openEO graph, so such tile-years run one job per remaining date interval and
   are combined locally: max-NDVI and counts exactly, the RGB median as a
