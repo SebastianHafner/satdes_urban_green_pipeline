@@ -33,6 +33,14 @@ def main() -> None:
     parser.add_argument(
         "--force-reacquire", action="store_true", help="Bypass the tile store cache and re-download every tile"
     )
+    parser.add_argument(
+        "--save-rgb",
+        action="store_true",
+        help=(
+            "Also acquire an annual cloud-masked median RGB composite per tile/year (one extra DES job "
+            "each) and write per-year RGB mosaics to <out>/stitched/rgb_<year>.vrt"
+        ),
+    )
     parser.add_argument("--tile-size", type=int, default=10_000, help="DES request tile size in meters")
     parser.add_argument("--cloud-threshold", type=int, default=70, help="Max scene cloud cover percentage")
     parser.add_argument("--crs", default="EPSG:3006", help="Working CRS (default: SWEREF99 TM)")
@@ -69,6 +77,7 @@ def main() -> None:
         output_dir=args.out,
         tile_store_dir=args.tile_store,
         force_reacquire=args.force_reacquire,
+        save_rgb=args.save_rgb,
         tile_size=args.tile_size,
         cloud_threshold=args.cloud_threshold,
         crs=args.crs,

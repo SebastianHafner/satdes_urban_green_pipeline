@@ -5,8 +5,8 @@ urban_green.tile_store.TileStore, so only the tiles relevant to the current
 ROI are used even when the store holds many more tiles overall. Instead of
 mosaicking every year into memory, the pipeline processes one tile (all
 years) at a time, writing each into its window of the working grid. The
-per-year "stitched" mosaics are written as VRTs that reference
-the tile files.
+per-year "stitched" mosaics (NDVI, and RGB with --save-rgb) are written as
+VRTs that reference the tile files.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from rasterio.windows import Window, from_bounds
 from urban_green.grid import Tile
 from urban_green.tile_store import TileStore
 
-# tile -> {year: ndvi raster path}
+# tile -> {year: raster path} (NDVI, or RGB composite)
 TilePaths = Dict[Tile, Dict[int, Path]]
 
 
@@ -39,6 +39,22 @@ def resolve_tile_paths(tile_store: TileStore, tiles: List[Tile], years: List[int
                     f"at {tile_store.root} -- run acquisition before processing."
                 )
             tile_paths[tile][year] = record.ndvi_path
+    return tile_paths
+
+
+def resolve_rgb_tile_paths(tile_store: TileStore, tiles: List[Tile], years: List[int]) -> TilePaths:
+    """Look up every (tile, year) RGB composite in the store; raise if any is missing."""
+    tile_paths = {}
+    for tile in tiles:
+        tile_paths[tile] = {}
+        for year in years:
+            rgb_path = tile_store.is_rgb_available(tile.row, tile.col, year)
+            if rgb_path is None:
+                raise FileNotFoundError(
+                    f"RGB composite for tile ({tile.row}, {tile.col}), year {year} is not in the tile store "
+                    f"at {tile_store.root} -- run acquisition with save_rgb before processing."
+                )
+            tile_paths[tile][year] = rgb_path
     return tile_paths
 
 
@@ -100,38 +116,57 @@ def read_tile_stack(year_paths: Dict[int, Path], years: List[int], transform: Af
     return stack, window
 
 
+_GDAL_DTYPES = {"float16": "Float32", "float32": "Float32", "float64": "Float64", "uint8": "Byte", "uint16": "UInt16"}
+
+
 def write_year_vrt(tile_files: List[Path], transform: Affine, out_shape: Tuple[int, int], crs: str, out_file: Path) -> Path:
     """Write a VRT mosaic of the given tile rasters on the working grid, referencing (not copying) them.
 
+    Every band of the tiles is mosaicked (e.g. 1 band for NDVI, 3 for RGB); band count,
+    dtype, nodata, colour interpretation and descriptions are taken from the first tile.
     Tile paths are stored as absolute paths, so the VRT breaks if the tile store is moved.
     """
     height, width = out_shape
-    sources = []
+    placements = []  # (absolute path, src width, src height, window)
     for path in tile_files:
         with rasterio.open(path) as src:
-            window = tile_window(src, transform)
-            dtype = src.dtypes[0]
-            nodata = src.nodata
-            sources.append(
-                f"""    <ComplexSource>
-      <SourceFilename relativeToVRT="0">{escape(str(Path(path).resolve()))}</SourceFilename>
-      <SourceBand>1</SourceBand>
-      <SrcRect xOff="0" yOff="0" xSize="{src.width}" ySize="{src.height}" />
+            if not placements:
+                count, dtype, nodata = src.count, src.dtypes[0], src.nodata
+                colorinterp, descriptions = src.colorinterp, src.descriptions
+            elif src.count != count:
+                raise ValueError(f"Tile {path} has {src.count} bands, expected {count}.")
+            placements.append((Path(path).resolve(), src.width, src.height, tile_window(src, transform)))
+
+    nodata_xml = "" if nodata is None else f"\n    <NoDataValue>{'nan' if np.isnan(nodata) else nodata}</NoDataValue>"
+    bands_xml = []
+    for band in range(1, count + 1):
+        meta_xml = ""
+        if descriptions[band - 1]:
+            meta_xml += f"\n    <Description>{escape(descriptions[band - 1])}</Description>"
+        if colorinterp[band - 1].name not in ("undefined", "gray"):
+            meta_xml += f"\n    <ColorInterp>{colorinterp[band - 1].name.capitalize()}</ColorInterp>"
+        sources_xml = "\n".join(
+            f"""    <ComplexSource>
+      <SourceFilename relativeToVRT="0">{escape(str(path))}</SourceFilename>
+      <SourceBand>{band}</SourceBand>
+      <SrcRect xOff="0" yOff="0" xSize="{src_width}" ySize="{src_height}" />
       <DstRect xOff="{window.col_off}" yOff="{window.row_off}" xSize="{window.width}" ySize="{window.height}" />
     </ComplexSource>"""
-            )
-    gdal_dtype = {"float16": "Float32", "float32": "Float32", "float64": "Float64", "uint8": "Byte"}[dtype]
-    nodata_xml = "" if nodata is None else f"\n    <NoDataValue>{'nan' if np.isnan(nodata) else nodata}</NoDataValue>"
+            for path, src_width, src_height, window in placements
+        )
+        bands_xml.append(
+            f"""  <VRTRasterBand dataType="{_GDAL_DTYPES[dtype]}" band="{band}">{meta_xml}{nodata_xml}
+{sources_xml}
+  </VRTRasterBand>"""
+        )
     geotransform = ", ".join(repr(float(v)) for v in transform.to_gdal())
     srs = escape(rasterio.crs.CRS.from_user_input(crs).to_wkt())
-    sources_xml = "\n".join(sources)
+    bands = "\n".join(bands_xml)
     out_file.write_text(
         f"""<VRTDataset rasterXSize="{width}" rasterYSize="{height}">
   <SRS>{srs}</SRS>
   <GeoTransform>{geotransform}</GeoTransform>
-  <VRTRasterBand dataType="{gdal_dtype}" band="1">{nodata_xml}
-{sources_xml}
-  </VRTRasterBand>
+{bands}
 </VRTDataset>
 """
     )
@@ -139,12 +174,18 @@ def write_year_vrt(tile_files: List[Path], transform: Affine, out_shape: Tuple[i
 
 
 def write_year_vrts(
-    tile_paths: TilePaths, years: List[int], transform: Affine, out_shape: Tuple[int, int], crs: str, out_dir: Path
+    tile_paths: TilePaths,
+    years: List[int],
+    transform: Affine,
+    out_shape: Tuple[int, int],
+    crs: str,
+    out_dir: Path,
+    prefix: str = "maxndvi",
 ) -> Dict[int, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     return {
         year: write_year_vrt(
-            [paths[year] for paths in tile_paths.values()], transform, out_shape, crs, out_dir / f"maxndvi_{year}.vrt"
+            [paths[year] for paths in tile_paths.values()], transform, out_shape, crs, out_dir / f"{prefix}_{year}.vrt"
         )
         for year in years
     }

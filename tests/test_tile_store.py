@@ -66,3 +66,68 @@ def test_store_persists_across_reopen(tmp_path):
 
     reopened = TileStore(store_dir)
     assert reopened.is_available(1, 1, 2019) is not None
+
+
+def test_rgb_register_then_available_round_trip(tmp_path):
+    store = TileStore(tmp_path / "store")
+    rgb_path = store.rgb_path(3, -2, 2021)
+    assert store.is_rgb_available(3, -2, 2021) is None
+    _write(rgb_path)
+
+    store.register_rgb(3, -2, 2021, "EPSG:3006", 70, rgb_path)
+
+    assert store.is_rgb_available(3, -2, 2021) == rgb_path
+    assert store.is_available(3, -2, 2021) is None  # RGB and NDVI are cached independently
+
+    rgb_path.unlink()
+    assert store.is_rgb_available(3, -2, 2021) is None
+
+
+def test_store_opens_catalog_created_before_rgb_support(tmp_path):
+    import sqlite3
+
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    legacy = sqlite3.connect(store_dir / "catalog.sqlite")
+    legacy.execute(
+        "CREATE TABLE tiles (tile_row INTEGER NOT NULL, tile_col INTEGER NOT NULL, year INTEGER NOT NULL, "
+        "crs TEXT NOT NULL, cloud_threshold INTEGER NOT NULL, ndvi_path TEXT NOT NULL, obs_path TEXT NOT NULL, "
+        "processed_at TEXT NOT NULL, PRIMARY KEY (tile_row, tile_col, year))"
+    )
+    ndvi_path, obs_path = store_dir / "0_0" / "2020" / "ndvi.tif", store_dir / "0_0" / "2020" / "obs.tif"
+    _write(ndvi_path)
+    _write(obs_path)
+    legacy.execute(
+        "INSERT INTO tiles VALUES (0, 0, 2020, 'EPSG:3006', 70, ?, ?, '2025-01-01')", (str(ndvi_path), str(obs_path))
+    )
+    legacy.commit()
+    legacy.close()
+
+    store = TileStore(store_dir)
+    assert store.is_rgb_available(0, 0, 2020) is None
+    # Rows from before acquisition versioning were produced by method version 1 -> re-acquired.
+    assert store.is_available(0, 0, 2020) is None
+    store.register(0, 0, 2020, "EPSG:3006", 70, ndvi_path, obs_path)
+    assert store.is_available(0, 0, 2020) is not None
+
+
+def test_tiles_from_older_acquisition_version_count_as_missing(tmp_path):
+    from urban_green import tile_store as ts
+
+    store = TileStore(tmp_path / "store")
+    ndvi_path, obs_path = store.paths(0, 0, 2020)
+    rgb_path = store.rgb_path(0, 0, 2020)
+    for path in (ndvi_path, obs_path, rgb_path):
+        _write(path)
+    store.register(0, 0, 2020, "EPSG:3006", 70, ndvi_path, obs_path)
+    store.register_rgb(0, 0, 2020, "EPSG:3006", 70, rgb_path)
+    assert store.is_available(0, 0, 2020) is not None
+    assert store.is_rgb_available(0, 0, 2020) is not None
+
+    store._conn.execute("UPDATE tiles SET acquisition_version = ?", (ts.ACQUISITION_VERSION - 1,))
+    store._conn.execute("UPDATE rgb_tiles SET acquisition_version = ?", (ts.ACQUISITION_VERSION - 1,))
+    assert store.is_available(0, 0, 2020) is None
+    assert store.is_rgb_available(0, 0, 2020) is None
+
+    store.register(0, 0, 2020, "EPSG:3006", 70, ndvi_path, obs_path)  # re-acquired -> current version again
+    assert store.is_available(0, 0, 2020) is not None

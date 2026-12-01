@@ -28,6 +28,9 @@ class PipelineConfig:
     # tiles between them.
     tile_store_dir: Path = Path("./tile_store")
     force_reacquire: bool = False  # bypass the tile store cache and re-download every tile
+    # Also acquire an annual cloud-masked median RGB composite per tile/year (one extra DES
+    # job each) and write per-year RGB mosaics (stitched/rgb_<year>.vrt).
+    save_rgb: bool = False
 
     tile_size: int = 10_000  # meters, per-tile DES request size
     cloud_threshold: int = 70  # max eo:cloud_cover percentage per Sentinel-2 scene
