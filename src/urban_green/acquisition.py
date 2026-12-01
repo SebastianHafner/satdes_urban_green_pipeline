@@ -79,10 +79,24 @@ def _write_single_band(array: np.ndarray, transform, crs, out_file: Path, dtype:
 
 def excluded_dates(tile: Tile, year: int, config: PipelineConfig) -> List[dt.date]:
     """Days in the tile's summer window with products lacking the DN offset (left out of acquisition)."""
-    dates = scenes.no_offset_dates(tile.geometry, config.crs, get_start_date(year), get_end_date(year))
-    if dates:
-        logger.info("Tile %s %d: excluding days with products lacking the DN offset %s", tile.name, year, [d.isoformat() for d in dates])
-    return dates
+    start, end = get_start_date(year), get_end_date(year)
+    dates = scenes.no_offset_dates(tile.geometry, config.crs, start, end)
+    if not dates:
+        return dates
+    logger.info("Tile %s %d: excluding days with products lacking the DN offset %s", tile.name, year, [d.isoformat() for d in dates])
+
+    # Excluding days splits the window into one openEO job per interval. DES fails a job whose
+    # interval holds no scene (e.g. the single day between two excluded days, without an
+    # overpass), so intervals without a usable product are excluded entirely.
+    usable = scenes.usable_dates(tile.geometry, config.crs, start, end, config.cloud_threshold)
+    empty_days = []
+    for lo, hi in scenes.split_excluding(start, end, dates):
+        lo, hi = dt.date.fromisoformat(lo), dt.date.fromisoformat(hi)
+        if not any(lo <= d < hi for d in usable):
+            empty_days += [lo + dt.timedelta(days=i) for i in range((hi - lo).days)]
+    if empty_days:
+        logger.info("Tile %s %d: also excluding intervals without usable scenes (%d days)", tile.name, year, len(empty_days))
+    return sorted(set(dates) | set(empty_days))
 
 
 def _run_composite(datacube, config: PipelineConfig) -> Composite:

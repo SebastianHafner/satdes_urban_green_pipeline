@@ -129,3 +129,18 @@ def test_acquire_all_passes_excluded_dates_to_ndvi_and_rgb(tmp_path, monkeypatch
         calls.clear()
         acquisition.acquire_all(None, [Tile(0, 0, (0, 0, 100, 100))], [2020], config, store)
         assert calls == []  # cached, and the STAC lookup is skipped too
+
+
+def test_excluded_dates_drops_intervals_without_usable_scenes(monkeypatch):
+    # 2018-08-07 lies between two excluded days and has no overpass: DES would fail that job.
+    no_offset = [dt.date(2018, 8, d) for d in (1, 6, 8, 31)]
+    monkeypatch.setattr(scenes, "no_offset_dates", lambda geom, crs, start, end: no_offset)
+    usable = [dt.date(2018, 7, 1), dt.date(2018, 8, 3), dt.date(2018, 8, 9)]
+    monkeypatch.setattr(scenes, "usable_dates", lambda geom, crs, start, end, cloud: usable)
+    config = PipelineConfig(roi_path="x", years=[2018, 2019], output_dir="x")
+    exclude = acquisition.excluded_dates(Tile(0, 0, (0, 0, 100, 100)), 2018, config)
+    assert dt.date(2018, 8, 7) in exclude
+    assert dt.date(2018, 9, 1) not in exclude  # outside the window
+    assert sentinel2.summer_intervals(2018, exclude) == [
+        ["2018-06-01", "2018-08-01"], ["2018-08-02", "2018-08-06"], ["2018-08-09", "2018-08-31"]
+    ]

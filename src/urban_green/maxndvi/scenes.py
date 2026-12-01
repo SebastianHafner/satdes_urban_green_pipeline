@@ -79,6 +79,20 @@ def no_offset_dates(geom: BaseGeometry, crs: str, start: str, end: str) -> List[
     return sorted(dates)
 
 
+def usable_dates(geom: BaseGeometry, crs: str, start: str, end: str, cloud_cover_threshold: int) -> List[dt.date]:
+    """Acquisition dates in [start, end) with at least one product over `geom` that carries the
+    DN offset and passes the same cloud-cover filter as the openEO load (cloud cover < threshold)."""
+    to_wgs84 = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    bbox = to_wgs84.transform_bounds(*geom.bounds)
+    dates = set()
+    for item in _stac_items(bbox, start, end):
+        props = item.get("properties", {})
+        cloud = props.get("eo:cloud_cover")
+        if has_offset(props.get("des:converted_from", "")) and (cloud is None or cloud < cloud_cover_threshold):
+            dates.add(dt.date.fromisoformat((props.get("start_datetime") or props["datetime"])[:10]))
+    return sorted(dates)
+
+
 def split_excluding(start: str, end: str, exclude: Iterable[dt.date]) -> List[List[str]]:
     """Split the half-open interval [start, end) into sub-intervals that skip the given whole days."""
     intervals, cursor = [], dt.date.fromisoformat(start)
