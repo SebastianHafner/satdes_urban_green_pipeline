@@ -231,8 +231,11 @@ def test_tile_by_tile_run_matches_whole_array_computation(tmp_path, monkeypatch)
         )),
     )
     masks = region_masks(roi, transform, shape, "name")
+    by_region = pd.read_csv(outputs_dir / "green_area_statistics_by_region.csv")
+    assert (by_region["threshold"] == threshold).all()
+    assert (by_region["threshold_source"] == "user").all()
     pd.testing.assert_frame_equal(
-        pd.read_csv(outputs_dir / "green_area_statistics_by_region.csv"),
+        by_region.drop(columns=["threshold", "threshold_source"]),
         pd.read_csv(io.StringIO(
             statistics.green_area_stats_by_region(expected, YEARS, masks).to_csv(index=False)
         )),
@@ -336,3 +339,169 @@ def test_rgb_not_acquired_without_save_rgb(tmp_path, monkeypatch):
 def test_reflectance_to_uint16_scales_clips_and_masks_nodata():
     values = np.array([[[np.nan, 0.0, 0.12345, 1.5]]], dtype=np.float32)
     np.testing.assert_array_equal(acquisition.reflectance_to_uint16(values), [[[0, 1, 1234, 10_000]]])
+
+
+# --- Global vs local thresholds ---------------------------------------------------------
+
+# Left half (x < 100 m) of a 20x20 px ROI is region "a", right half region "b". Each is bimodal,
+# but "b" is shifted up: the GMM cut is about 0.3 in "a" and 0.5 in "b" (and about 0.4 pooled).
+REGION_MODES = {"a": (0.1, 0.5), "b": (0.3, 0.7)}
+
+
+def _fake_acquire_bimodal_tiles(connection, tiles, years, config, tile_store) -> None:
+    for tile in tiles:
+        rng = np.random.default_rng(tile.row * 100 + tile.col)
+        minx, _, _, maxy = tile.bounds
+        low, high = REGION_MODES["a" if minx < 100 else "b"]
+        for year in years:
+            ndvi_path, obs_path = tile_store.paths(tile.row, tile.col, year)
+            obs_path.parent.mkdir(parents=True, exist_ok=True)
+            vegetated = rng.random((TILE_PX, TILE_PX)) < 0.5
+            ndvi = np.where(vegetated, high, low) + rng.normal(0, 0.03, (TILE_PX, TILE_PX))
+            with rasterio.open(
+                ndvi_path, "w", driver="GTiff", height=TILE_PX, width=TILE_PX, count=1, dtype="float16",
+                crs="EPSG:3006", transform=rasterio.transform.from_origin(minx, maxy, GRID_SIZE, GRID_SIZE),
+                nodata=np.nan,
+            ) as dst:
+                dst.write(ndvi.astype(np.float16), 1)
+            obs_path.write_bytes(b"x")
+            tile_store.register(tile.row, tile.col, year, config.crs, config.cloud_threshold, ndvi_path, obs_path)
+
+
+def _two_region_roi(tmp_path, names=("a", "b"), field="name") -> Path:
+    roi_path = tmp_path / "roi_regions.gpkg"
+    gpd.GeoDataFrame(
+        {field: list(names), "geometry": [box(0, 0, 100, 200), box(100, 0, 200, 200)]}, crs="EPSG:3006"
+    ).to_file(roi_path, driver="GPKG")
+    return roi_path
+
+
+def _run_regions(tmp_path, monkeypatch, out_name, **kwargs) -> Path:
+    monkeypatch.setattr(acquisition, "connect", lambda config: None)
+    monkeypatch.setattr(acquisition, "acquire_all", _fake_acquire_bimodal_tiles)
+    monkeypatch.setattr(thresholding, "MIN_REGION_PIXELS", 100)  # 200 px x 5 years per region
+    if "roi_path" not in kwargs:
+        kwargs["roi_path"] = _two_region_roi(tmp_path)
+    config = PipelineConfig(
+        years=YEARS, output_dir=tmp_path / out_name, tile_store_dir=tmp_path / "tile_store", tile_size=100, **kwargs
+    )
+    return run(config)
+
+
+def _read_stack(output_dir: Path, prefix: str) -> np.ndarray:
+    stack = []
+    for year in YEARS:
+        name = f"stitched/maxndvi_{year}.vrt" if prefix == "maxndvi" else f"outputs/vegetation_{year}.tif"
+        with rasterio.open(output_dir / name) as src:
+            stack.append(src.read(1))
+    return np.stack(stack)
+
+
+def test_local_thresholds_are_fitted_and_applied_per_region(tmp_path, monkeypatch):
+    outputs_dir = _run_regions(tmp_path, monkeypatch, "local", region_id_field="name", threshold_mode="local")
+
+    thresholds = pd.read_csv(outputs_dir / "thresholds.csv").set_index("region")
+    assert list(thresholds["threshold_source"]) == ["fitted", "fitted"]
+    assert 0.25 < thresholds.loc["a", "threshold"] < 0.35
+    assert 0.45 < thresholds.loc["b", "threshold"] < 0.55
+    assert (thresholds["n_valid_pixel_years"] == 200 * len(YEARS)).all()
+
+    # Whole-array reference: each half classified with its own threshold.
+    ndvi = _read_stack(outputs_dir.parent, "maxndvi").astype(np.float32)
+    per_pixel = np.where(
+        np.arange(20)[None, :] < 10, np.float32(thresholds.loc["a", "threshold"]), np.float32(thresholds.loc["b", "threshold"])
+    ).repeat(20, axis=0)
+    expected = thresholding.run_thresholding(ndvi, np.ones((20, 20), bool), window=3, threshold=per_pixel).smoothed_stack
+    np.testing.assert_array_equal(_read_stack(outputs_dir.parent, "vegetation"), expected.astype(np.uint8))
+
+    by_region = pd.read_csv(outputs_dir / "green_area_statistics_by_region.csv")
+    assert set(by_region.columns) >= {"region", "year", "green_area_km2", "threshold", "threshold_source"}
+    for name in ("a", "b"):
+        assert (by_region.loc[by_region["region"] == name, "threshold"] == thresholds.loc[name, "threshold"]).all()
+
+
+def test_global_and_local_outputs_share_schema(tmp_path, monkeypatch):
+    global_dir = _run_regions(tmp_path, monkeypatch, "global", region_id_field="name")
+    local_dir = _run_regions(tmp_path, monkeypatch, "local", region_id_field="name", threshold_mode="local")
+    for name in ("thresholds.csv", "green_area_statistics_by_region.csv", "green_area_statistics.csv"):
+        g, l = pd.read_csv(global_dir / name), pd.read_csv(local_dir / name)
+        assert list(g.columns) == list(l.columns)
+        assert list(g["region" if "region" in g else "year"]) == list(l["region" if "region" in l else "year"])
+    g = pd.read_csv(global_dir / "thresholds.csv")
+    assert (g["threshold_source"] == "global").all()
+    assert (g["threshold"] == g["global_threshold"]).all()
+    # The global threshold is fitted the same way in both modes.
+    assert g["global_threshold"].iloc[0] == pd.read_csv(local_dir / "thresholds.csv")["global_threshold"].iloc[0]
+
+
+def test_local_mode_with_one_region_equals_global_mode(tmp_path, monkeypatch):
+    roi_path = _two_region_roi(tmp_path, names=("all", "all"))
+    global_dir = _run_regions(tmp_path, monkeypatch, "global", roi_path=roi_path)
+    local_dir = _run_regions(tmp_path, monkeypatch, "local", roi_path=roi_path, region_id_field="name", threshold_mode="local")
+
+    local_thresholds = pd.read_csv(local_dir / "thresholds.csv")
+    assert list(local_thresholds["threshold_source"]) == ["fitted"]
+    assert local_thresholds["threshold"].iloc[0] == pytest.approx(local_thresholds["global_threshold"].iloc[0], abs=1e-6)
+    np.testing.assert_array_equal(_read_stack(global_dir.parent, "vegetation"), _read_stack(local_dir.parent, "vegetation"))
+    for name in ("green_area_statistics.csv", "change_statistics.csv"):
+        pd.testing.assert_frame_equal(pd.read_csv(global_dir / name), pd.read_csv(local_dir / name))
+
+
+def test_small_region_falls_back_to_global_threshold(tmp_path, monkeypatch):
+    monkeypatch.setattr(thresholding, "MIN_REGION_PIXELS", 10_000)
+    # _run_regions would lower it again; set up the run by hand.
+    monkeypatch.setattr(acquisition, "connect", lambda config: None)
+    monkeypatch.setattr(acquisition, "acquire_all", _fake_acquire_bimodal_tiles)
+    outputs_dir = run(PipelineConfig(
+        roi_path=_two_region_roi(tmp_path), years=YEARS, output_dir=tmp_path / "out",
+        tile_store_dir=tmp_path / "tile_store", tile_size=100, region_id_field="name", threshold_mode="local",
+    ))
+    thresholds = pd.read_csv(outputs_dir / "thresholds.csv")
+    assert (thresholds["threshold_source"] == "fallback_global").all()
+    assert (thresholds["threshold"] == thresholds["global_threshold"]).all()
+    assert thresholds["fallback_reason"].str.contains("valid pixel-years").all()
+
+
+def test_local_mode_rejects_missing_region_ids(tmp_path, monkeypatch):
+    roi_path = tmp_path / "roi_null.gpkg"
+    gpd.GeoDataFrame(
+        {"name": ["a", None], "geometry": [box(0, 0, 100, 200), box(100, 0, 200, 200)]}, crs="EPSG:3006"
+    ).to_file(roi_path, driver="GPKG")
+    monkeypatch.setattr(acquisition, "acquire_all", lambda *a, **k: pytest.fail("must fail before acquisition"))
+    with pytest.raises(ValueError, match="no value in region_id_field"):
+        run(PipelineConfig(roi_path=roi_path, years=YEARS, output_dir=tmp_path / "out", region_id_field="name",
+                           threshold_mode="local"))
+
+
+def test_local_mode_rejects_overlapping_regions(tmp_path, monkeypatch):
+    roi_path = tmp_path / "roi_overlap.gpkg"
+    gpd.GeoDataFrame(
+        {"name": ["a", "b"], "geometry": [box(0, 0, 120, 200), box(100, 0, 200, 200)]}, crs="EPSG:3006"
+    ).to_file(roi_path, driver="GPKG")
+    monkeypatch.setattr(acquisition, "acquire_all", lambda *a, **k: pytest.fail("must fail before acquisition"))
+    with pytest.raises(ValueError, match="overlap"):
+        run(PipelineConfig(roi_path=roi_path, years=YEARS, output_dir=tmp_path / "out", region_id_field="name",
+                           threshold_mode="local"))
+
+
+def test_unknown_region_id_field_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(acquisition, "acquire_all", lambda *a, **k: pytest.fail("must fail before acquisition"))
+    with pytest.raises(ValueError, match="not a column"):
+        run(PipelineConfig(roi_path=_two_region_roi(tmp_path), years=YEARS, output_dir=tmp_path / "out",
+                           region_id_field="nope"))
+
+
+def test_config_local_mode_requires_region_id_field(tmp_path):
+    with pytest.raises(ValueError, match="needs region_id_field"):
+        PipelineConfig(roi_path=tmp_path / "roi.gpkg", years=YEARS, output_dir=tmp_path, threshold_mode="local")
+
+
+def test_config_local_mode_rejects_user_threshold(tmp_path):
+    with pytest.raises(ValueError, match="cannot be combined with ndvi_threshold"):
+        PipelineConfig(roi_path=tmp_path / "roi.gpkg", years=YEARS, output_dir=tmp_path, threshold_mode="local",
+                       region_id_field="name", ndvi_threshold=0.5)
+
+
+def test_config_rejects_unknown_threshold_mode(tmp_path):
+    with pytest.raises(ValueError, match="threshold_mode must be one of"):
+        PipelineConfig(roi_path=tmp_path / "roi.gpkg", years=YEARS, output_dir=tmp_path, threshold_mode="regional")

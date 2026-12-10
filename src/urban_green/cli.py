@@ -4,7 +4,7 @@ import argparse
 import logging
 from typing import List
 
-from urban_green.config import PipelineConfig
+from urban_green.config import THRESHOLD_MODES, PipelineConfig
 from urban_green.pipeline import run
 from urban_green.thresholding import GMM_SAMPLE_SIZE_DEFAULT
 
@@ -61,7 +61,22 @@ def main() -> None:
         ),
     )
     parser.add_argument(
-        "--region-id-field", default=None, help="ROI column to group tiles/statistics by named sub-region"
+        "--region-id-field",
+        default=None,
+        help=(
+            "ROI column naming sub-regions; statistics are also reported per region. With "
+            "--threshold-mode local, also the regions thresholds are fitted for (use a unique key "
+            "for one threshold per polygon, a grouping column for one per group)"
+        ),
+    )
+    parser.add_argument(
+        "--threshold-mode",
+        choices=THRESHOLD_MODES,
+        default="global",
+        help=(
+            "global: one automatic threshold for the whole ROI (default). local: one automatic threshold "
+            "per --region-id-field region, falling back to the global one where a region's fit isn't sound"
+        ),
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
@@ -85,6 +100,7 @@ def main() -> None:
         ndvi_threshold=args.ndvi_threshold,
         gmm_sample_size=args.gmm_sample_size,
         region_id_field=args.region_id_field,
+        threshold_mode=args.threshold_mode,
     )
     run(config)
 

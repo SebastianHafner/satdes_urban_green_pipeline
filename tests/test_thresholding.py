@@ -157,3 +157,45 @@ def test_value_sampler_is_uniform_across_chunks():
         sampler.add(chunk)
     first_half_share = np.mean(sampler.sample < 100_000)
     assert 0.48 < first_half_share < 0.52
+
+
+def test_classify_accepts_per_pixel_threshold():
+    stack = np.full((2, 1, 2), 0.4, dtype=np.float32)
+    threshold = np.array([[0.3, 0.5]], dtype=np.float32)
+    binary = thresholding.classify(stack, np.ones((1, 2), bool), threshold)
+    np.testing.assert_array_equal(binary[:, 0, :], [[1, 0], [1, 0]])
+
+
+def _sampler(values):
+    sampler = thresholding.ValueSampler()
+    sampler.add(np.asarray(values, dtype=np.float32))
+    return sampler
+
+
+def test_fit_region_thresholds_fits_each_region_and_falls_back():
+    rng = np.random.default_rng(0)
+    bimodal = lambda low, high: np.concatenate([rng.normal(low, 0.03, 2000), rng.normal(high, 0.03, 2000)])  # noqa: E731
+    samplers = {
+        "low": _sampler(bimodal(0.05, 0.45)),
+        "high": _sampler(bimodal(0.35, 0.75)),
+        "tiny": _sampler(bimodal(0.05, 0.45)[:50]),
+        "all_green": _sampler(bimodal(0.75, 0.9)),  # cut above REASONABLE_THRESHOLD_RANGE
+    }
+    result = thresholding.fit_region_thresholds(samplers, global_threshold=0.4, min_pixels=100)
+    assert result["low"].source == "fitted" and 0.2 < result["low"].threshold < 0.3
+    assert result["high"].source == "fitted" and 0.5 < result["high"].threshold < 0.6
+    for name in ("tiny", "all_green"):
+        assert result[name].source == "fallback_global"
+        assert result[name].threshold == 0.4
+    assert "valid pixel-years" in result["tiny"].fallback_reason
+    assert "outside" in result["all_green"].fallback_reason
+
+
+def test_fit_region_thresholds_falls_back_when_gmm_fails(monkeypatch):
+    def fail(gmm):
+        raise ValueError("no separation")
+
+    monkeypatch.setattr(thresholding, "gmm_threshold", fail)
+    result = thresholding.fit_region_thresholds({"r": _sampler(np.linspace(0, 1, 500))}, 0.4, min_pixels=10)
+    assert result["r"].source == "fallback_global"
+    assert "did not separate" in result["r"].fallback_reason

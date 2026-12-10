@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import rasterio
 from rasterio import windows
 from tqdm import tqdm
@@ -18,12 +19,15 @@ from tqdm import tqdm
 from urban_green import acquisition, change, report, statistics, stitching, thresholding
 from urban_green.config import PipelineConfig
 from urban_green.roi import (
+    check_region_overlaps,
     load_roi,
     rasterize_geometry,
+    rasterize_regions,
     region_geometries,
     roi_geometry,
     tile_roi,
     tiles_to_geodataframe,
+    validate_region_field,
 )
 from urban_green.tile_store import TileStore
 
@@ -41,6 +45,38 @@ def _iter_tiles(tile_paths: stitching.TilePaths, years, transform, roi_geom, des
         ndvi_stack, window = stitching.read_tile_stack(year_paths, years, transform)
         mask = rasterize_geometry(roi_geom, windows.transform(window, transform), ndvi_stack.shape[1:])
         yield ndvi_stack, mask, window
+
+
+def _values_by_region(ndvi_stack: np.ndarray, region_raster: np.ndarray):
+    """Yield (region index, (T, n) NDVI values) for every region index > 0 in a tile."""
+    flat = region_raster.ravel()
+    pixels = np.flatnonzero(flat)
+    if pixels.size == 0:
+        return
+    pixels = pixels[np.argsort(flat[pixels], kind="stable")]
+    indices, starts = np.unique(flat[pixels], return_index=True)
+    values = ndvi_stack.reshape(ndvi_stack.shape[0], -1)[:, pixels]
+    yield from zip(indices, np.split(values, starts[1:], axis=1))
+
+
+def _thresholds_table(region_thresholds, global_threshold, region_counts, n_valid) -> pd.DataFrame:
+    """One row per region (or one "all" row without regions): the threshold used and its source."""
+    if not region_thresholds:
+        region_thresholds = {"all": thresholding.RegionThreshold(global_threshold, "global")}
+        region_counts = {"all": (n_valid, None)}
+    return pd.DataFrame(
+        [
+            {
+                "region": name,
+                "threshold": r.threshold,
+                "threshold_source": r.source,
+                "fallback_reason": r.fallback_reason,
+                "n_valid_pixel_years": int(region_counts[name][0].sum()),
+                "global_threshold": global_threshold,
+            }
+            for name, r in region_thresholds.items()
+        ]
+    )
 
 
 def _create_raster(path: Path, out_shape, transform, crs: str, dtype: str, nodata):
@@ -64,6 +100,16 @@ def run(config: PipelineConfig) -> Path:
 
     logger.info("Loading ROI: %s", config.roi_path)
     roi = load_roi(config.roi_path, config.crs)
+
+    # Regions are checked before any acquisition, so a bad region field fails fast.
+    local = config.threshold_mode == "local"
+    regions = {}
+    if config.region_id_field:
+        validate_region_field(roi, config.region_id_field, allow_missing_ids=not local)
+        regions = region_geometries(roi, config.region_id_field)
+        if local:
+            check_region_overlaps(regions)
+    region_names, region_geoms = list(regions), list(regions.values())
 
     # Preparing grid
     logger.info("Resolving national grid tiles (tile_size=%d m)", config.tile_size)
@@ -97,28 +143,55 @@ def run(config: PipelineConfig) -> Path:
 
     roi_geom = roi_geometry(roi)
 
-    # Pass 1: sample NDVI inside the ROI, for the GMM threshold and the distribution figure.
+    # Pass 1: sample NDVI inside the ROI, for the GMM threshold(s) and the distribution figure.
+    # The global sampler is filled in both modes, so the global threshold is the same in both.
     logger.info("Sampling NDVI inside the ROI (%d tiles)", len(tile_paths))
     sampler = thresholding.ValueSampler(config.gmm_sample_size)
-    for ndvi_stack, mask, _ in _iter_tiles(tile_paths, config.years, transform, roi_geom, "sampling"):
+    region_sample_size = min(config.gmm_sample_size, thresholding.REGION_GMM_SAMPLE_SIZE)
+    region_samplers = [thresholding.ValueSampler(region_sample_size) for _ in region_names] if local else []
+    for ndvi_stack, mask, window in _iter_tiles(tile_paths, config.years, transform, roi_geom, "sampling"):
         sampler.add(ndvi_stack[:, mask])
+        if local:
+            region_raster = rasterize_regions(region_geoms, windows.transform(window, transform), mask.shape)
+            for index, values in _values_by_region(ndvi_stack, region_raster):
+                region_samplers[index - 1].add(values)
 
     if config.ndvi_threshold is None:
-        logger.info("Thresholding (global GMM + %d-year majority vote)", config.majority_vote_window)
-        threshold = thresholding.fit_sampled_threshold(sampler)
-        thresholding.check_threshold_range(threshold)
+        logger.info(
+            "Thresholding (%s GMM + %d-year majority vote)",
+            "per-region" if local else "global",
+            config.majority_vote_window,
+        )
+        global_threshold = thresholding.fit_sampled_threshold(sampler)
+        thresholding.check_threshold_range(global_threshold)
+        global_source = "global"
     else:
         logger.info(
             "Thresholding (user-defined threshold %.3f + %d-year majority vote)",
             config.ndvi_threshold,
             config.majority_vote_window,
         )
-        threshold = config.ndvi_threshold
+        global_threshold = config.ndvi_threshold
+        global_source = "user"
+
+    if local:
+        logger.info("Fitting per-region thresholds (%d regions of %s)", len(region_names), config.region_id_field)
+        region_thresholds = thresholding.fit_region_thresholds(
+            dict(zip(region_names, region_samplers)), global_threshold
+        )
+        # Index 0 (in the ROI but, through pixel-edge effects, in no region) gets the global threshold.
+        # float32, like the NDVI, so a region at the global threshold classifies exactly as in global mode.
+        threshold_lut = np.array(
+            [global_threshold] + [region_thresholds[name].threshold for name in region_names], dtype=np.float32
+        )
+    else:
+        region_thresholds = {
+            name: thresholding.RegionThreshold(float(global_threshold), global_source) for name in region_names
+        }
 
     outputs_dir = config.output_dir / "outputs"
     outputs_dir.mkdir(parents=True, exist_ok=True)
 
-    regions = region_geometries(roi, config.region_id_field) if config.region_id_field else {}
     n_years = len(config.years)
     n_valid = np.zeros(n_years, dtype=np.int64)
     n_green = np.zeros(n_years, dtype=np.int64)
@@ -142,6 +215,11 @@ def run(config: PipelineConfig) -> Path:
         )
 
         for ndvi_stack, mask, window in _iter_tiles(tile_paths, config.years, transform, roi_geom, "classifying"):
+            window_transform = windows.transform(window, transform)
+            if local:
+                threshold = threshold_lut[rasterize_regions(region_geoms, window_transform, mask.shape)]
+            else:
+                threshold = global_threshold
             result = thresholding.run_thresholding(
                 ndvi_stack, mask, window=config.majority_vote_window, threshold=threshold
             )
@@ -159,7 +237,6 @@ def run(config: PipelineConfig) -> Path:
             loss_counts += statistics.change_counts(change_years["loss_year"], config.years)
             gain_counts += statistics.change_counts(change_years["gain_year"], config.years)
 
-            window_transform = windows.transform(window, transform)
             tile_bounds = windows.bounds(window, transform)
             for name, geom in regions.items():
                 if not _boxes_intersect(geom.bounds, tile_bounds):
@@ -177,16 +254,33 @@ def run(config: PipelineConfig) -> Path:
     change_stats = statistics.change_summary_from_counts(loss_counts, gain_counts, config.years)
     change_stats.to_csv(outputs_dir / "change_statistics.csv", index=False)
 
+    thresholds = _thresholds_table(region_thresholds, global_threshold, region_counts, n_valid)
+    thresholds.to_csv(outputs_dir / "thresholds.csv", index=False)
+
     if config.region_id_field:
         logger.info("Writing per-region statistics (region_id_field=%s)", config.region_id_field)
         region_stats = statistics.green_area_stats_by_region_from_counts(region_counts, config.years)
+        region_stats = region_stats.merge(thresholds[["region", "threshold", "threshold_source"]], on="region")
         region_stats.to_csv(outputs_dir / "green_area_statistics_by_region.csv", index=False)
 
     logger.info("Generating report figures")
     figures_dir = config.output_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
-    report.plot_ndvi_distribution(sampler.sample, threshold, figures_dir / "ndvi_distribution.png")
-    report.plot_green_area_timeseries(stats, threshold, figures_dir / "green_area_timeseries.png")
+    fitted = [r.threshold for r in region_thresholds.values() if r.source == "fitted"]
+    used = [r.threshold for r in region_thresholds.values()]
+    report.plot_ndvi_distribution(
+        sampler.sample,
+        global_threshold,
+        figures_dir / "ndvi_distribution.png",
+        region_thresholds=fitted if local else None,
+        n_regions=len(region_thresholds),
+    )
+    report.plot_green_area_timeseries(
+        stats,
+        global_threshold,
+        figures_dir / "green_area_timeseries.png",
+        threshold_range=(min(used), max(used)) if local else None,
+    )
 
     logger.info("Pipeline complete. Outputs in %s", outputs_dir)
     return outputs_dir
