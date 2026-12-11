@@ -58,7 +58,7 @@ python -m urban_green.cli \
 
 By default the vegetated/non-vegetated threshold is detected automatically
 (global GMM over all ROI pixels and years). If the detected threshold falls
-outside the expected range (0.2–0.6, `REASONABLE_THRESHOLD_RANGE` in
+outside the expected range (0.2–0.7, `REASONABLE_THRESHOLD_RANGE` in
 `thresholding.py`), a warning is logged — check `figures/ndvi_distribution.png`.
 For large ROIs the GMM is fitted on a random sample of at most 1,000,000 valid
 pixels (change with `--gmm-sample-size`); smaller ROIs use all pixels.
@@ -68,6 +68,36 @@ To skip automatic detection and use your own threshold, pass `--ndvi-threshold`:
 python -m urban_green.cli --roi tests/data/tatorter_2023_orebro.parquet \
     --years 2022:2025 --out ./outputs --ndvi-threshold 0.5
 ```
+
+### Global vs local thresholds
+
+`--threshold-mode` decides what the automatic threshold is fitted on:
+
+- `global` (default): one GMM threshold for the whole ROI, as described above.
+- `local`: one GMM threshold per region of `--region-id-field`. Use a unique key
+  column for one threshold per polygon, or a grouping column (e.g. municipality)
+  for one threshold per group of polygons.
+
+```bash
+python -m urban_green.cli --roi regions.gpkg --years 2018:2025 --out ./outputs \
+    --region-id-field tatort_id --threshold-mode local
+```
+
+A region uses the global threshold instead of its own (`threshold_source =
+fallback_global` in `thresholds.csv`, with the reason) if it has fewer than
+5,000 valid pixel-years (`MIN_REGION_PIXELS`), if its GMM does not separate two
+classes, or if its threshold falls outside `REASONABLE_THRESHOLD_RANGE` (0.2–0.7). Small
+or almost all-green/all-built-up regions often fall back. Each region's GMM is
+fitted on at most 200,000 sampled pixels (`REGION_GMM_SAMPLE_SIZE`).
+
+Local mode requires every feature to have a region id and regions not to overlap
+(beyond slivers of 50 m²), so that every pixel has exactly one threshold;
+`--ndvi-threshold` cannot be combined with it.
+
+Both modes write the same files with the same columns, so runs can be compared
+by joining their `green_area_statistics_by_region.csv` on `region, year`. In
+`ndvi_distribution.png`, local runs also show the fitted regional thresholds;
+`green_area_timeseries.png` shows the range of regional thresholds used.
 
 ### Tile store (acquisition cache)
 
@@ -164,7 +194,8 @@ Written under `<output_dir>/outputs/`:
 | `green_gain_year.tif` | Year of the **first** non-vegetated→vegetated transition per pixel (uint16, fill=0 = no gain) |
 | `green_area_statistics.csv` | Annual green area (km²), % cover, and year-on-year change |
 | `change_statistics.csv` | Annual green loss/gain area (km²) |
-| `green_area_statistics_by_region.csv` | Same as above, broken out per named sub-region (only if `--region-id-field` was given) |
+| `green_area_statistics_by_region.csv` | Same as above, broken out per named sub-region, plus the `threshold` and `threshold_source` each region was classified with (only if `--region-id-field` was given) |
+| `thresholds.csv` | Threshold per region (one `all` row without `--region-id-field`): `threshold`, `threshold_source` (`global`, `user`, `fitted` or `fallback_global`), `fallback_reason`, `n_valid_pixel_years`, `global_threshold` |
 
 
 

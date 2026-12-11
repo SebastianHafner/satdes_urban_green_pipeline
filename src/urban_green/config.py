@@ -7,6 +7,8 @@ from typing import List, Optional
 
 from urban_green.thresholding import GMM_SAMPLE_SIZE_DEFAULT
 
+THRESHOLD_MODES = ("global", "local")
+
 DES_ENDPOINT_DEFAULT = "https://openeo.digitalearth.se"
 # Placeholder test credentials from satdes_maxndvi, used only as a fallback so the
 # demonstrator still runs out of the box. Set DES_USERNAME / DES_PASSWORD for real access.
@@ -44,8 +46,12 @@ class PipelineConfig:
     gmm_sample_size: int = GMM_SAMPLE_SIZE_DEFAULT
 
     # Optional column in the ROI file used to name/group sub-regions (e.g. municipality name).
-    # When set, the ROI is tiled and statistics are reported per named feature.
+    # When set, statistics are also reported per region (features sharing an id form one region).
     region_id_field: Optional[str] = None
+    # "global": one automatic GMM threshold for the whole ROI. "local": one GMM threshold per
+    # region of region_id_field (per polygon if the field is a unique key, per group otherwise);
+    # regions whose fit isn't sound fall back to the global threshold.
+    threshold_mode: str = "global"
 
     des_endpoint: str = DES_ENDPOINT_DEFAULT
 
@@ -66,5 +72,12 @@ class PipelineConfig:
             raise ValueError("At least two years are required to compute year-on-year statistics.")
         if self.ndvi_threshold is not None and not -1.0 <= self.ndvi_threshold <= 1.0:
             raise ValueError(f"ndvi_threshold must be within [-1, 1], got {self.ndvi_threshold}.")
+        if self.threshold_mode not in THRESHOLD_MODES:
+            raise ValueError(f"threshold_mode must be one of {THRESHOLD_MODES}, got {self.threshold_mode!r}.")
+        if self.threshold_mode == "local":
+            if self.region_id_field is None:
+                raise ValueError("threshold_mode 'local' needs region_id_field: the regions to fit thresholds for.")
+            if self.ndvi_threshold is not None:
+                raise ValueError("threshold_mode 'local' fits thresholds automatically; it cannot be combined with ndvi_threshold.")
         if self.gmm_sample_size < 2:
             raise ValueError(f"gmm_sample_size must be at least 2, got {self.gmm_sample_size}.")

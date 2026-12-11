@@ -1,10 +1,10 @@
-"""Global-GMM + temporally-smoothed NDVI thresholding."""
+"""GMM + temporally-smoothed NDVI thresholding, with one global or one threshold per region."""
 from __future__ import annotations
 
 import logging
 import warnings
 from dataclasses import dataclass
-from typing import Optional
+from typing import Dict, Optional, Union
 
 import numpy as np
 from scipy.optimize import brentq
@@ -15,12 +15,23 @@ logger = logging.getLogger(__name__)
 
 # Plausible range for a vegetated/non-vegetated cut on annual max-NDVI. An automatically
 # fitted threshold outside it usually means the NDVI distribution isn't cleanly bimodal.
-REASONABLE_THRESHOLD_RANGE = (0.2, 0.6)
+# The upper bound allows the cuts of 0.6-0.65 seen in leafy suburban regions (Malmö area);
+# a nearly all-green region typically fits 0.75 or more.
+REASONABLE_THRESHOLD_RANGE = (0.2, 0.7)
 
 # Maximum number of pixels the GMM is fitted on. Larger ROIs are randomly subsampled: the
 # threshold is stable at this size, and fitting tens of millions of float32 values makes
 # the GMM numerically unstable (it can collapse into two identical components).
 GMM_SAMPLE_SIZE_DEFAULT = 1_000_000
+
+# Local thresholds: per-region GMM sample cap (keeps memory bounded with many regions), and
+# the minimum number of valid pixel-years a region needs for its own fit. Regions below it,
+# or whose fit fails or falls outside REASONABLE_THRESHOLD_RANGE, use the global threshold.
+REGION_GMM_SAMPLE_SIZE = 200_000
+MIN_REGION_PIXELS = 5_000
+
+# A threshold is a scalar or a per-pixel (H, W) array.
+Threshold = Union[float, np.ndarray]
 
 
 def fit_gmm(values: np.ndarray, n_components: int = 2, random_state: int = 42) -> GaussianMixture:
@@ -106,8 +117,11 @@ def fit_global_threshold(
     return fit_sampled_threshold(sampler)
 
 
-def classify(ndvi_stack: np.ndarray, mask: np.ndarray, threshold: float) -> np.ndarray:
-    """Binary vegetated (1) / non-vegetated (0) classification; NaN outside the ROI or nodata."""
+def classify(ndvi_stack: np.ndarray, mask: np.ndarray, threshold: Threshold) -> np.ndarray:
+    """Binary vegetated (1) / non-vegetated (0) classification; NaN outside the ROI or nodata.
+
+    `threshold` is a scalar or an (H, W) array of per-pixel thresholds (applied to every year).
+    """
     binary = (ndvi_stack >= threshold).astype(np.float32)
     binary[:, ~mask] = np.nan
     binary[np.isnan(ndvi_stack)] = np.nan
@@ -141,7 +155,7 @@ def majority_vote_smooth(binary_stack: np.ndarray, window: int = 3) -> np.ndarra
 
 @dataclass
 class ThresholdResult:
-    threshold: float
+    threshold: Threshold
     binary_stack: np.ndarray  # (T, H, W), pre-smoothing
     smoothed_stack: np.ndarray  # (T, H, W), post majority-vote
 
@@ -160,14 +174,72 @@ def check_threshold_range(threshold: float) -> None:
         )
 
 
+@dataclass
+class RegionThreshold:
+    """The threshold one region is classified with, and where it came from."""
+
+    threshold: float
+    source: str  # "fitted" (own GMM), "fallback_global", "global" or "user"
+    fallback_reason: str = ""
+
+
+def fit_region_thresholds(
+    samplers: Dict[str, ValueSampler], global_threshold: float, min_pixels: Optional[int] = None
+) -> Dict[str, RegionThreshold]:
+    """Fit one GMM threshold per region; fall back to `global_threshold` where that isn't sound.
+
+    A region falls back if it has fewer than `min_pixels` valid pixel-years (default
+    MIN_REGION_PIXELS), if its GMM does not separate two classes, or if its threshold lies
+    outside REASONABLE_THRESHOLD_RANGE (typically a region that is almost all green or all
+    built-up, whose NDVI distribution isn't bimodal).
+    """
+    min_pixels = max(MIN_REGION_PIXELS if min_pixels is None else min_pixels, 2)
+    low, high = REASONABLE_THRESHOLD_RANGE
+    results = {}
+    for name, sampler in samplers.items():
+        reason = ""
+        if sampler.n_seen < min_pixels:
+            reason = f"only {sampler.n_seen} valid pixel-years (minimum {min_pixels})"
+        else:
+            try:
+                threshold = gmm_threshold(fit_gmm(sampler.sample.astype(np.float64)))
+            except ValueError:
+                reason = "GMM did not separate two NDVI classes"
+            else:
+                if not low <= threshold <= high:
+                    reason = f"fitted threshold {threshold:.3f} outside [{low:.2f}, {high:.2f}]"
+        if reason:
+            logger.info("Region %s: %s; using the global threshold %.4f", name, reason, global_threshold)
+            results[name] = RegionThreshold(float(global_threshold), "fallback_global", reason)
+        else:
+            logger.info("Region %s: fitted NDVI threshold %.4f (%d valid pixel-years)", name, threshold, sampler.n_seen)
+            results[name] = RegionThreshold(float(threshold), "fitted")
+
+    fallbacks = [name for name, r in results.items() if r.source == "fallback_global"]
+    if fallbacks:
+        shown = ", ".join(fallbacks[:10]) + (", ..." if len(fallbacks) > 10 else "")
+        logger.warning(
+            "%d of %d regions use the global threshold %.4f instead of their own fit (%s); "
+            "see thresholds.csv for the reasons.",
+            len(fallbacks),
+            len(results),
+            global_threshold,
+            shown,
+        )
+    return results
+
+
 def run_thresholding(
     ndvi_stack: np.ndarray,
     mask: np.ndarray,
     window: int = 3,
-    threshold: Optional[float] = None,
+    threshold: Optional[Threshold] = None,
     gmm_sample_size: int = GMM_SAMPLE_SIZE_DEFAULT,
 ) -> ThresholdResult:
-    """Classify and smooth the NDVI stack; fits a global GMM threshold unless `threshold` is given."""
+    """Classify and smooth the NDVI stack; fits a global GMM threshold unless `threshold` is given.
+
+    `threshold` may be a scalar or an (H, W) array of per-pixel thresholds.
+    """
     if threshold is None:
         threshold = fit_global_threshold(ndvi_stack, mask, sample_size=gmm_sample_size)
         check_threshold_range(threshold)
