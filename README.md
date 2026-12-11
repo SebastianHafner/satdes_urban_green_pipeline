@@ -58,7 +58,7 @@ python -m urban_green.cli \
 
 By default the vegetated/non-vegetated threshold is detected automatically
 (global GMM over all ROI pixels and years). If the detected threshold falls
-outside the expected range (0.2–0.6, `REASONABLE_THRESHOLD_RANGE` in
+outside the expected range (0.2–0.7, `REASONABLE_THRESHOLD_RANGE` in
 `thresholding.py`), a warning is logged — check `figures/ndvi_distribution.png`.
 For large ROIs the GMM is fitted on a random sample of at most 1,000,000 valid
 pixels (change with `--gmm-sample-size`); smaller ROIs use all pixels.
@@ -86,7 +86,7 @@ python -m urban_green.cli --roi regions.gpkg --years 2018:2025 --out ./outputs \
 A region uses the global threshold instead of its own (`threshold_source =
 fallback_global` in `thresholds.csv`, with the reason) if it has fewer than
 5,000 valid pixel-years (`MIN_REGION_PIXELS`), if its GMM does not separate two
-classes, or if its threshold falls outside `REASONABLE_THRESHOLD_RANGE`. Small
+classes, or if its threshold falls outside `REASONABLE_THRESHOLD_RANGE` (0.2–0.7). Small
 or almost all-green/all-built-up regions often fall back. Each region's GMM is
 fitted on at most 200,000 sampled pixels (`REGION_GMM_SAMPLE_SIZE`).
 

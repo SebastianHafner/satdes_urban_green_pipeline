@@ -178,12 +178,14 @@ def test_fit_region_thresholds_fits_each_region_and_falls_back():
     samplers = {
         "low": _sampler(bimodal(0.05, 0.45)),
         "high": _sampler(bimodal(0.35, 0.75)),
+        "suburban": _sampler(bimodal(0.45, 0.85)),  # cut ~0.65: inside the range, kept
         "tiny": _sampler(bimodal(0.05, 0.45)[:50]),
         "all_green": _sampler(bimodal(0.75, 0.9)),  # cut above REASONABLE_THRESHOLD_RANGE
     }
     result = thresholding.fit_region_thresholds(samplers, global_threshold=0.4, min_pixels=100)
     assert result["low"].source == "fitted" and 0.2 < result["low"].threshold < 0.3
     assert result["high"].source == "fitted" and 0.5 < result["high"].threshold < 0.6
+    assert result["suburban"].source == "fitted" and 0.6 < result["suburban"].threshold < 0.7
     for name in ("tiny", "all_green"):
         assert result[name].source == "fallback_global"
         assert result[name].threshold == 0.4

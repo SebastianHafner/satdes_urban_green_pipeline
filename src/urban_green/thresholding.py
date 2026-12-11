@@ -15,7 +15,9 @@ logger = logging.getLogger(__name__)
 
 # Plausible range for a vegetated/non-vegetated cut on annual max-NDVI. An automatically
 # fitted threshold outside it usually means the NDVI distribution isn't cleanly bimodal.
-REASONABLE_THRESHOLD_RANGE = (0.2, 0.6)
+# The upper bound allows the cuts of 0.6-0.65 seen in leafy suburban regions (Malmö area);
+# a nearly all-green region typically fits 0.75 or more.
+REASONABLE_THRESHOLD_RANGE = (0.2, 0.7)
 
 # Maximum number of pixels the GMM is fitted on. Larger ROIs are randomly subsampled: the
 # threshold is stable at this size, and fitting tens of millions of float32 values makes
